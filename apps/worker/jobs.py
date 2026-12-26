@@ -5,6 +5,7 @@ import os
 import json
 import hashlib
 import re
+import time
 import requests
 from PyPDF2 import PdfReader
 import io
@@ -16,6 +17,17 @@ from utils.utils import Colors
 
 
 JOB_QUEUE = "job_queue"
+# A failed job stays in JOB_QUEUE until it succeeds or is moved to DEAD_QUEUE.
+# These two keys only record when to run it again and how often it has been run.
+RETRY_AT_KEY = "job_queue:retry_at"  # sorted set: stream id -> unix time
+ATTEMPTS_KEY = "job_queue:attempts"  # hash: stream id -> attempts started
+DEAD_QUEUE = "job_queue:dead"  # stream: original fields plus the error
+
+# Retries follow after 1, 3, 9, 27, 81, 243 and 729 minutes, about 18 hours in
+# all. They must outlast the one hour PDF cache, which can hold a bad download.
+MAX_ATTEMPTS = 8
+RETRY_BASE_SECONDS = 60
+RETRY_FACTOR = 3
 ARXIV_ID_PATTERN = re.compile(
     r"(?P<identifier>(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?)",
     re.IGNORECASE,
@@ -233,60 +245,128 @@ class JobManager:
             job["html_url"] = self.arxiv.convert_url_to_html_url(job["pdf_url"])
         return job
 
-    def _run_job(self, stream_id, fields, retries=3):
+    def _parse_job(self, fields):
+        """Return the job type and normalized payload, or raise if it can never run."""
         serialized_job = fields.get(b"job") or fields.get("job")
+        if not serialized_job:
+            raise ValueError("Job has no payload")
         if isinstance(serialized_job, bytes):
             serialized_job = serialized_job.decode("utf-8")
-        if not serialized_job:
-            print(f"{Colors.RED}Job {stream_id!r} has no payload{Colors.WHITE}")
-            return False
-
-        job = self._normalize_job(json.loads(serialized_job))
+        job = json.loads(serialized_job)
+        if not isinstance(job, dict):
+            raise ValueError("Job payload is not a JSON object")
         job_type = job.get("job_type")
-        job_func = self.JOBS.get(job_type)
-        if job_func is None:
-            print(f"{Colors.RED}Unknown job type {job_type!r}{Colors.WHITE}")
+        if job_type not in self.JOBS:
+            raise ValueError(f"Unknown job type {job_type!r}")
+        return job_type, json.dumps(self._normalize_job(job))
+
+    def _remove_job(self, stream_id, dead_fields=None):
+        """Drop a job and its retry state in one step, keeping a dead job's record."""
+        with self.redis.pipeline(transaction=True) as pipe:
+            if dead_fields is not None:
+                pipe.xadd(DEAD_QUEUE, dead_fields)
+            pipe.xdel(JOB_QUEUE, stream_id)
+            pipe.zrem(RETRY_AT_KEY, stream_id)
+            pipe.hdel(ATTEMPTS_KEY, stream_id)
+            pipe.execute()
+
+    def _bury_job(self, stream_id, fields, attempts, error):
+        print(f"{Colors.RED}Giving up on job {stream_id!r}: {error}{Colors.WHITE}")
+        self._remove_job(
+            stream_id,
+            {
+                **fields,
+                "error": error,
+                "attempts": attempts,
+                "stream_id": stream_id,
+                "failed_at": int(time.time()),
+            },
+        )
+
+    def _run_job(self, stream_id, fields, retries=3):
+        """Make one attempt, of up to `retries` immediate tries, at a job."""
+        try:
+            job_type, payload = self._parse_job(fields)
+        except Exception as exc:
+            self._bury_job(stream_id, fields, 1, f"{type(exc).__name__}: {exc}")
             return False
 
-        normalized_payload = json.dumps(job)
+        # Counted before running, so a job that kills the worker is bounded too.
+        attempts = self.redis.hincrby(ATTEMPTS_KEY, stream_id, 1)
+        if attempts > MAX_ATTEMPTS:
+            self._bury_job(
+                stream_id, fields, MAX_ATTEMPTS, "worker stopped during the last attempt"
+            )
+            return False
+
         for attempt in range(1, retries + 1):
             try:
                 print(f"{Colors.BLUE}Job: {job_type} (attempt {attempt}/{retries}){Colors.WHITE}")
-                job_func(normalized_payload)
-                self.redis.xdel(JOB_QUEUE, stream_id)
-                return True
+                self.JOBS[job_type](payload)
+                break
             except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
                 print(f"{Colors.RED}{job_type} failed: {exc}{Colors.WHITE}")
-        return False
+        else:
+            if attempts >= MAX_ATTEMPTS:
+                self._bury_job(stream_id, fields, attempts, error)
+            else:
+                delay = RETRY_BASE_SECONDS * RETRY_FACTOR ** (attempts - 1)
+                self.redis.zadd(RETRY_AT_KEY, {stream_id: time.time() + delay})
+                print(f"{Colors.YELLOW}Retrying {job_type} in {delay}s{Colors.WHITE}")
+            return False
+
+        self._remove_job(stream_id)
+        return True
+
+    def _ready_jobs(self, stop_when_empty, block_ms):
+        """Yield jobs to run now, alternating due retries with unread entries."""
+        cursor = "0-0"
+        while True:
+            due = self.redis.zrangebyscore(
+                RETRY_AT_KEY, "-inf", time.time(), start=0, num=10
+            )
+            for stream_id in due:
+                entries = self.redis.xrange(JOB_QUEUE, stream_id, stream_id)
+                if entries:
+                    yield entries[0]
+                else:
+                    # The entry was trimmed or cleared from the stream.
+                    self._remove_job(stream_id)
+
+            jobs = self.redis.xread(
+                streams={JOB_QUEUE: cursor},
+                count=100,
+                block=None if stop_when_empty or due else block_ms,
+            )
+            if stop_when_empty and not jobs and not due:
+                return
+            for _, entries in jobs:
+                for stream_id, fields in entries:
+                    cursor = stream_id
+                    # After a restart this reads the backlog again, including
+                    # failed jobs that are still waiting for their retry time.
+                    if self.redis.zscore(RETRY_AT_KEY, stream_id) is None:
+                        yield stream_id, fields
 
     def process_jobs(self, stop_when_empty=False, max_jobs=None, block_ms=5000):
-        """Process existing backlog first, deleting only successful jobs."""
-        cursor = "0-0"
+        """Process the backlog, then new jobs, retrying failures when they are due.
+
+        With stop_when_empty, return once nothing is ready to run. Failed jobs
+        that are waiting for a later retry are left for the next run.
+        """
         attempted = 0
         succeeded = 0
-
-        while True:
-            try:
-                jobs = self.redis.xread(
-                    streams={JOB_QUEUE: cursor},
-                    count=100,
-                    block=None if stop_when_empty else block_ms,
-                )
-                if not jobs:
-                    if stop_when_empty:
-                        return {"attempted": attempted, "succeeded": succeeded}
-                    continue
-
-                for _, entries in jobs:
-                    for stream_id, fields in entries:
-                        cursor = stream_id
-                        attempted += 1
-                        succeeded += int(self._run_job(stream_id, fields))
-                        if max_jobs is not None and attempted >= max_jobs:
-                            return {"attempted": attempted, "succeeded": succeeded}
-            except (KeyboardInterrupt, SystemExit):
-                self.jobs_info()
-                raise
+        try:
+            for stream_id, fields in self._ready_jobs(stop_when_empty, block_ms):
+                attempted += 1
+                succeeded += int(self._run_job(stream_id, fields))
+                if max_jobs is not None and attempted >= max_jobs:
+                    break
+        except (KeyboardInterrupt, SystemExit):
+            self.jobs_info()
+            raise
+        return {"attempted": attempted, "succeeded": succeeded}
 
     def start_workers(self):
         return self.process_jobs(stop_when_empty=False)
@@ -334,6 +414,8 @@ class JobManager:
     def jobs_info(self): 
         print("Queue State")
         print(f"queue length: {self.redis.xlen('job_queue')}")
+        print(f"waiting for retry: {self.redis.zcard(RETRY_AT_KEY)}")
+        print(f"dead jobs: {self.redis.xlen(DEAD_QUEUE)}")
         # print("Ingest Workers")
         # for w in ingest_workers:
         #     print(f"Worker {w.name}:")
