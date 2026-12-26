@@ -33,7 +33,7 @@ Search retrieves candidates from both pgvector and PostgreSQL full-text search. 
 
 - PostgreSQL, full-text search, and pgvector keep the serving path small and make metadata and vector results easy to join. A dedicated vector database would scale farther, but would add another system to operate.
 - Content-addressed PDFs make storage idempotent and catch duplicate documents even when their URLs differ. Hashing extracted PDF text is slower than hashing raw bytes, but is less sensitive to packaging changes.
-- Redis Streams are a lightweight fit for the current workload. The present single-consumer loop is simpler than consumer groups or a workflow engine, at the cost of weaker recovery and horizontal-worker coordination.
+- Redis Streams are a lightweight fit for the current workload. The present single-consumer loop is simpler than consumer groups or a workflow engine, at the cost of horizontal-worker coordination. A failed job stays on the stream and is retried with growing delays for about 18 hours. Jobs that still fail, and malformed ones, move to the `job_queue:dead` stream with their error (`redis-cli XRANGE job_queue:dead - +`).
 - OpenAI provides production embeddings and summaries, with local model paths available for development. That keeps local iteration possible, but local and hosted model outputs are not identical.
 - The ranker is intentionally legible and tunable. It is easier to debug than a learned ranker, but its fixed weights will eventually become the quality ceiling.
 
