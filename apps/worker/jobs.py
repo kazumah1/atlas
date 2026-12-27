@@ -6,11 +6,10 @@ import json
 import hashlib
 import re
 import time
-import requests
 from PyPDF2 import PdfReader
 import io
 from infra.postgres import _postgres_db, _vector_db, _images_db, new_conn, db_search_by_pdf_url
-from infra.redis import get_cached_pdf, cache_pdf
+from apps.worker.download import get_pdf
 from infra.gcs import upload_paper
 from apps.worker.processor import embed, figures, keywords, summarize
 from utils.utils import Colors
@@ -24,7 +23,7 @@ ATTEMPTS_KEY = "job_queue:attempts"  # hash: stream id -> attempts started
 DEAD_QUEUE = "job_queue:dead"  # stream: original fields plus the error
 
 # Retries follow after 1, 3, 9, 27, 81, 243 and 729 minutes, about 18 hours in
-# all. They must outlast the one hour PDF cache, which can hold a bad download.
+# all, so that they outlast an outage of ArXiv, OpenAI or GCS.
 MAX_ATTEMPTS = 8
 RETRY_BASE_SECONDS = 60
 RETRY_FACTOR = 3
@@ -109,33 +108,39 @@ class JobManager:
         for storing the raw pdf of the paper to GCS
         '''
         # ingest doc to object storage
-        pdf_content = get_cached_pdf(job['id'])
-        if pdf_content is None:
-            pdf_url = job["pdf_url"]
-            response = requests.get(pdf_url)
-            pdf_content = response.content
-            cache_pdf(job['id'], pdf_content)
+        pdf_content = get_pdf(job['id'], job["pdf_url"])
         filename = job["content_hash"] + ".pdf"
 
         upload_paper(filename, pdf_content)
 
         print(f"{Colors.GREEN}Successfully stored paper to GCS{Colors.WHITE}")
 
-    def db_push(self, job: dict):
+    def save_and_queue(self, paper: dict):
+        """Save a paper and queue all of its jobs, or do neither.
+
+        Later runs skip saved papers, so a paper saved without jobs would never
+        be processed. The row is committed only after Redis accepts the jobs. If
+        that commit fails, the jobs find no paper, fail and are set aside.
+        Returns False if the paper was already saved.
+        """
+        jobs = [{**paper, "job_type": job_type} for job_type in self.JOBS]
         with new_conn() as conn:
-            conn.execute(
+            inserted = conn.execute(
                 """INSERT INTO Papers 
                     (external_id, source, title, authors, pdf_url, html_url, content_hash, tags, published_at)
                     VALUES 
                     (%(id)s, %(source)s, %(title)s, %(authors)s, %(pdf_url)s, %(html_url)s, %(content_hash)s, %(tags)s, %(published_at)s)
                     ON CONFLICT (external_id) DO NOTHING;
                 """,
-                job
-            )
+                paper
+            ).rowcount
+            if not inserted:
+                return False
+            self.add_jobs(jobs)
             conn.commit()
-        print(f"{Colors.GREEN}Successfully stored initial DB entry{Colors.WHITE}")
+        print(f"{Colors.GREEN}Successfully saved paper and queued its jobs{Colors.WHITE}")
+        return True
 
- 
     def initialize_redis(self):
         load_dotenv()
         if os.getenv("DEVELOPMENT") == 'true':
@@ -154,34 +159,29 @@ class JobManager:
         # self.worker = Worker([self.ingest_q, self.process_q], connection=self.redis)
 
     def hash_file(self, pdf_url, job_id):
-        pdf_content = get_cached_pdf(job_id)
-        max_retries = 4
-        retries = 0
-        completed = False
-        while not completed and retries < max_retries:
-            if pdf_content is None:
-                response = requests.get(pdf_url)
-                pdf_content = response.content
-                cache_pdf(job_id, pdf_content)
-            mem_object = io.BytesIO(pdf_content)
-            file = PdfReader(mem_object)
-            h = hashlib.sha256()
-            for page in file.pages:
-                text = page.extract_text()
-                text_bytes = text.encode('utf-8', errors='surrogatepass').decode('utf-16', errors='ignore').encode('utf-8')
-                h.update(text_bytes)
-            return h.hexdigest()
-    
+        file = PdfReader(io.BytesIO(get_pdf(job_id, pdf_url)))
+        h = hashlib.sha256()
+        for page in file.pages:
+            text = page.extract_text()
+            text_bytes = text.encode('utf-8', errors='surrogatepass').decode('utf-16', errors='ignore').encode('utf-8')
+            h.update(text_bytes)
+        return h.hexdigest()
+
     def add_job(self, job: dict):
-        r = self.redis
+        return self.add_jobs([job])[0]
+
+    def add_jobs(self, jobs: list[dict]):
+        """Queue every job in one step, or none of them."""
         # TODO: use pydantic
         required_fields = {"id", "pdf_url", "html_url", "source", "job_type"}
-        for field in required_fields:
-            if field not in job.keys():
-                raise ValueError("missing or incorrect field: ", field)
-        serialized_job = json.dumps(job)
-        return r.xadd(JOB_QUEUE, {"job": serialized_job}, maxlen=50000, approximate=False)
-        
+        for job in jobs:
+            for field in required_fields:
+                if field not in job.keys():
+                    raise ValueError("missing or incorrect field: ", field)
+        with self.redis.pipeline(transaction=True) as pipe:
+            for job in jobs:
+                pipe.xadd(JOB_QUEUE, {"job": json.dumps(job)}, maxlen=50000, approximate=False)
+            return pipe.execute()
 
     def create_job_set(self, entry):
         '''
@@ -189,7 +189,7 @@ class JobManager:
         types:
             - store: store raw pdf into gcs (ingestor)
             - embed: store text embeddings to vector db (pgvector) for semantic search (processor)
-            - db_push: insert new postgres row (ingestor)
+            - save_and_queue: insert new postgres row and queue the jobs below (ingestor)
             - figures: extract figures from pdf/html, store in gcs, map to corresponding pdf (processor)
             - summarize: use llm to summarize paper to display on frontend (processor)
             - keywords: use tsvector to extract keywords from paper for later search and tagging (processor)
@@ -222,23 +222,7 @@ class JobManager:
             "tags":tags
         }
         self.store(job)
-        self.db_push(job)
-        for job_type in self.JOBS.keys():
-            job = {
-                "id":job_id,
-                "title":title,
-                "authors":authors,
-                "pdf_url":pdf_url,
-                "html_url":html_url,
-                "source":"arxiv",
-                "content_hash":content_hash,
-                "license":"",
-                "published_at":publish_date,
-                "tags":tags,
-                "job_type":job_type
-            }
-            self.add_job(job=job)
-
+        self.save_and_queue(job)
 
     def _normalize_job(self, job):
         if job.get("source") == "arxiv":
