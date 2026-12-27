@@ -2,7 +2,7 @@ import json
 from bs4 import BeautifulSoup
 from infra.postgres import _postgres_db, _images_db, _vector_db, test_tables, db_get_paper, drop_table, new_conn, has_embeddings, has_figures, has_keywords, has_summary
 from infra.gcs import upload_figure, upload_paper
-from infra.redis import cache_pdf, get_cached_pdf
+from apps.worker.download import fetch, get_pdf
 from apps.llm import OpenAIClient, OllamaClient
 from utils.utils import Colors
 from openai import OpenAI
@@ -70,7 +70,7 @@ def search(search_queries:list[str], max_results:int=10, page:int=0, sort:str="s
     url = URL + f'api/query?search_query={search_arg}&start={page}&sortBy={sort}&sortOrder={sort_order}'
     if max_results:
         url += f"&max_results={max_results}"
-    response = requests.get(url)
+    response = fetch(url)
     d = feedparser.parse(response.text)
     entries = _get_entries(d)
     # for entry in entries:
@@ -82,7 +82,7 @@ def subscribe(categories:list[str]):
     global URL
     rss_arg = "+".join(categories)
     url = URL + f'rss/{rss_arg}'
-    response = requests.get(url)
+    response = fetch(url)
     d = feedparser.parse(response.text)
     entries = _get_entries(d)
     # for entry in entries:
@@ -100,13 +100,7 @@ def embed(serialized_job):
     paper_id = job['id']
     if has_embeddings(paper_id):
         return
-    pdf_url = job['pdf_url']
-    pdf_content = get_cached_pdf(job['id'])
-    if pdf_content is None:
-        pdf_url = job["pdf_url"]
-        response = requests.get(pdf_url)
-        pdf_content = response.content
-        cache_pdf(job['id'], pdf_content)
+    pdf_content = get_pdf(paper_id, job['pdf_url'])
     memfile = BytesIO(pdf_content)
     reader = PdfReader(memfile)
 
@@ -175,13 +169,7 @@ def figures(serialized_job):
     paper_id = job['id']
     if has_figures(paper_id):
         return
-    pdf_url = job['pdf_url']
-    pdf_content = get_cached_pdf(job['id'])
-    if pdf_content is None:
-        pdf_url = job["pdf_url"]
-        response = requests.get(pdf_url)
-        pdf_content = response.content
-        cache_pdf(job['id'], pdf_content)
+    pdf_content = get_pdf(paper_id, job['pdf_url'])
     filestream = BytesIO(pdf_content)
     pdf = pymupdf.open(stream=filestream)
 
@@ -192,31 +180,30 @@ def figures(serialized_job):
     elif len(records) > 1:
         print(f"{Colors.YELLOW}More than one paper found{Colors.WHITE}")
 
-    img_count = 0
-    paper = records[0]
-    if paper:
-        for page in pdf:
-            images = page.get_images()
-            for img_idx, image in enumerate(images):
-                xref = image[0]
-                img = pdf.extract_image(xref)
-                img_bytes = BytesIO(img['image'])
-                file_destination = paper_id + '/' + str(img_count)
-                upload_figure(img_bytes, file_destination) 
-                
-                if paper:
-                    paper_table_id = paper["id"]
-                    with new_conn() as conn:
-                        conn.execute(
-                            "INSERT INTO images (blob_url, paper_id, caption) values (%s, %s, %s)",
-                            (file_destination, paper_table_id, "")
-                        )
-                        conn.commit()
+    # Rows are written together at the end, because has_figures takes any row to
+    # mean that every figure is stored. A retry uploads only what is missing.
+    paper_table_id = records[0]["id"]
+    file_destinations = []
+    for page in pdf:
+        for image in page.get_images():
+            try:
+                img_bytes = pdf.extract_image(image[0])["image"]
+            except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                # A damaged image stays damaged, so a retry would not help.
+                print(f"{Colors.YELLOW}Skipping unreadable image in {paper_id}: {exc}{Colors.WHITE}")
+                continue
+            file_destination = paper_id + '/' + str(len(file_destinations))
+            upload_figure(BytesIO(img_bytes), file_destination)
+            file_destinations.append(file_destination)
 
-                img_count += 1
-    print(f"{Colors.GREEN}Successfully stored figures{Colors.WHITE}")
-
-    return
+    with new_conn() as conn:
+        for file_destination in file_destinations:
+            conn.execute(
+                "INSERT INTO images (blob_url, paper_id, caption) values (%s, %s, %s)",
+                (file_destination, paper_table_id, "")
+            )
+        conn.commit()
+    print(f"{Colors.GREEN}Successfully stored {len(file_destinations)} figures{Colors.WHITE}")
 
 
 def summarize(serialized_job):

@@ -1,60 +1,14 @@
 import json
-import shutil
-import subprocess
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
-import redis
 
 from apps.worker import jobs as jobs_module
 from apps.worker.jobs import JOB_QUEUE, ArxivDataManager, JobManager
 
 DEAD_QUEUE = "job_queue:dead"
 HOUR = 3600
-
-
-@pytest.fixture(scope="session")
-def redis_socket(tmp_path_factory):
-    """A throwaway redis-server that listens only on a unix socket."""
-    binary = shutil.which("redis-server")
-    if binary is None:
-        pytest.skip("redis-server is not installed")
-    directory = tmp_path_factory.mktemp("redis")
-    socket = directory / "redis.sock"
-    server = subprocess.Popen(
-        [
-            binary,
-            "--port", "0",
-            "--unixsocket", str(socket),
-            "--dir", str(directory),
-            "--save", "",
-            "--appendonly", "no",
-        ],
-        stdout=subprocess.DEVNULL,
-    )
-    try:
-        client = redis.Redis(unix_socket_path=str(socket))
-        for _ in range(100):
-            try:
-                client.ping()
-                break
-            except redis.ConnectionError:
-                time.sleep(0.05)
-        else:
-            pytest.fail("redis-server did not start")
-        yield str(socket)
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
-
-
-@pytest.fixture
-def queue(redis_socket):
-    client = redis.Redis(unix_socket_path=redis_socket)
-    client.flushall()
-    return client
 
 
 @pytest.fixture
@@ -226,7 +180,7 @@ def test_retry_delay_grows_and_an_exhausted_job_is_kept_with_its_error(queue, cl
     delays = [b - a for a, b in zip(attempt_times, attempt_times[1:])]
     assert len(attempt_times) == jobs_module.MAX_ATTEMPTS
     assert delays == sorted(set(delays))
-    # A bad PDF response is cached for an hour, so retries must outlast the cache.
+    # Retries must outlast an outage of a few hours.
     assert attempt_times[-1] - started > 2 * HOUR
 
     [(_, dead)] = queue.xrange(DEAD_QUEUE)

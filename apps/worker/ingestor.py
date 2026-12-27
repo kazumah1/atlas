@@ -1,4 +1,4 @@
-import requests
+from apps.worker.download import fetch
 import hashlib
 import feedparser
 from bs4 import BeautifulSoup
@@ -24,7 +24,7 @@ def search(search_queries:list[str], max_results:int=10, page:int=0, sort:str="s
     global URL
     search_arg = "+AND+".join(search_queries)
     url = URL + f'search_query={search_arg}&start={page}&max_results={max_results}&sortBy={sort}&sortOrder={sort_order}'
-    response = requests.get(url)
+    response = fetch(url)
     d = feedparser.parse(response.text)
     entries = _get_entries(d)
     # for entry in entries:
@@ -38,7 +38,7 @@ def store(serialized_job):
     # ingest doc to object storage
     job = json.loads(serialized_job)
     pdf_url = job["pdf_url"]
-    response = requests.get(pdf_url)
+    response = fetch(pdf_url)
     filename = job["content_hash"] + ".pdf"
 
     upload_paper(filename, response.content)

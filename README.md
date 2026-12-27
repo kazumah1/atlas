@@ -25,7 +25,7 @@ flowchart LR
     K --> L[SvelteKit web app]
 ```
 
-Ingestion is split from enrichment because downloading a feed and running models have very different cost and failure profiles. The ingestor records the paper first, stores the PDF under a content hash, and puts the slower work on a Redis stream. Workers then create 768-dimensional embeddings, extract searchable text and figures, and produce a summary. PDFs are cached in Redis for an hour so those stages do not repeatedly download the same file.
+Ingestion is split from enrichment because downloading a feed and running models have very different cost and failure profiles. The ingestor stores the PDF under a content hash, then saves the paper and puts the slower work on a Redis stream in one step, so a saved paper always has its jobs. A paper or feed that fails does not stop the others; the run lists what it missed and exits with an error. Workers then create 768-dimensional embeddings, extract searchable text and figures, and produce a summary. PDFs are cached in Redis for an hour so those stages do not repeatedly download the same file.
 
 Search retrieves candidates from both pgvector and PostgreSQL full-text search. Results are de-duplicated and ranked with a 60/40 relevance-to-recency blend; relevance itself is 70% semantic similarity and 30% keyword matching.
 
